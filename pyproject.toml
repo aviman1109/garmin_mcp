@@ -9,12 +9,12 @@ description = "Multi-account Garmin MCP server"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
-    "garminconnect==0.2.38",
-    "mcp>=1.23.0",
+    "garminconnect>=0.3.1",
+    "mcp>=1.23.0,<2",
     "matplotlib>=3.9",
     "PyYAML>=6.0.2",
     "python-dotenv==1.0.1",
-    "requests==2.32.4",
+    "requests>=2.32.0",
     "uvicorn>=0.30.0",
 ]
 

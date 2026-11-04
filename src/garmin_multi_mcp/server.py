@@ -14,6 +14,7 @@ from starlette.routing import Mount, Route
 import uvicorn
 
 from garmin_multi_mcp.auth.policy import AuthorizationPolicy
+from garmin_multi_mcp.auth_web import auth_endpoint
 from garmin_multi_mcp.config import load_accounts, load_app_config
 from garmin_multi_mcp.garmin_api import GarminClientManager
 from garmin_multi_mcp.tools import register_tools
@@ -88,7 +89,7 @@ def _wrap_octet_stream_compat(app, request_path: str):
     return wrapped
 
 
-def _wrap_http_app(http_app, runtime_config) -> Starlette:
+def _wrap_http_app(http_app, runtime_config, accounts: dict) -> Starlette:
     wrapped_app = _wrap_trailing_slash_compat(http_app, runtime_config.path)
     wrapped_app = _wrap_octet_stream_compat(wrapped_app, runtime_config.path)
 
@@ -112,10 +113,12 @@ def _wrap_http_app(http_app, runtime_config) -> Starlette:
                 methods=["GET"],
             ),
             Route("/oauth/authorize", _oauth_disabled_endpoint, methods=["GET"]),
+            Route("/auth", auth_endpoint, methods=["GET", "POST"]),
             Mount("", app=wrapped_app),
         ],
     )
     root_app.state.runtime_config = runtime_config
+    root_app.state.garmin_accounts = accounts
     return root_app
 
 
@@ -145,14 +148,14 @@ def build_app() -> tuple[FastMCP, GarminClientManager, object]:
         allowed_origins=runtime_config.allowed_origins,
     )
     register_tools(app, manager, runtime_config.oidc, authz_policy)
-    return app, manager, runtime_config
+    return app, manager, runtime_config, accounts
 
 
 def main() -> None:
     """Run the server in stdio or remote HTTP mode."""
 
     try:
-        app, manager, runtime_config = build_app()
+        app, manager, runtime_config, accounts = build_app()
     except Exception as err:
         print(f"Server bootstrap failed: {err}", file=sys.stderr)
         raise
@@ -169,7 +172,7 @@ def main() -> None:
 
     transport = runtime_config.transport.lower()
     if transport in {"http", "streamable-http"}:
-        http_app = _wrap_http_app(app.streamable_http_app(), runtime_config)
+        http_app = _wrap_http_app(app.streamable_http_app(), runtime_config, accounts)
         uvicorn.run(http_app, host=runtime_config.host, port=runtime_config.port)
         return
 

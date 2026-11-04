@@ -1,9 +1,11 @@
 """Garmin account registry and client helpers.
 
-All Garmin Connect access flows through ``garminconnect.Garmin``; direct
-``import garth`` is deliberately avoided. ``GarthHTTPError`` is the only
-garth surface we touch and it's re-exported here so callers never import
-garth directly.
+All Garmin Connect access flows through ``garminconnect.Garmin`` (>=0.3).
+The 0.3.x release replaced garth with a native DI token flow that impersonates
+the Android GCM app; garth is no longer a dependency.
+
+Token format (0.3.x): a single ``garmin_tokens.json`` file per account directory,
+containing ``{di_token, di_refresh_token, di_client_id}``.
 """
 
 from __future__ import annotations
@@ -17,8 +19,12 @@ from pathlib import Path
 from typing import Any, Callable, TypeVar
 
 import requests
-from garminconnect import Garmin, GarminConnectAuthenticationError
-from garth.exc import GarthHTTPError  # re-exported — do not import garth elsewhere
+from garminconnect import (
+    Garmin,
+    GarminConnectAuthenticationError,
+    GarminConnectConnectionError,
+    GarminConnectTooManyRequestsError,
+)
 
 from garmin_multi_mcp.config import GarminAccount
 
@@ -40,14 +46,17 @@ def resolve_value(raw: str | None, file_path: str | None, env_var: str | None = 
 
 
 def token_exists(account: GarminAccount) -> bool:
-    return Path(account.expanded_token_path).exists()
+    path = Path(account.expanded_token_path)
+    if path.is_dir():
+        return (path / "garmin_tokens.json").exists()
+    return path.exists()
 
 
 def validate_tokens(account: GarminAccount) -> tuple[bool, str]:
     """Check whether stored tokens are usable."""
 
     if not token_exists(account):
-        return False, f"Token directory not found: {account.expanded_token_path}"
+        return False, f"Token file not found: {account.expanded_token_path}/garmin_tokens.json"
 
     old_stderr = sys.stderr
     sys.stderr = io.StringIO()
@@ -57,8 +66,8 @@ def validate_tokens(account: GarminAccount) -> tuple[bool, str]:
         client.get_full_name()
         return True, ""
     except FileNotFoundError:
-        return False, f"Token files missing in {account.expanded_token_path}"
-    except GarthHTTPError as err:
+        return False, f"Token file missing in {account.expanded_token_path}"
+    except (GarminConnectAuthenticationError, GarminConnectConnectionError) as err:
         return False, f"Token authentication failed: {str(err).split(':')[0]}"
     except Exception as err:  # pragma: no cover - defensive path
         return False, f"Token validation failed: {str(err).split(':')[0]}"
@@ -120,11 +129,11 @@ class GarminClientManager:
         try:
             client.login(account.expanded_token_path)
             return client
-        except (FileNotFoundError, GarthHTTPError, GarminConnectAuthenticationError) as err:
+        except (FileNotFoundError, GarminConnectAuthenticationError, GarminConnectConnectionError) as err:
             raise RuntimeError(
                 f"Unable to authenticate account '{account.account_id}' from token path "
-                f"{account.expanded_token_path}. Run garmin-multi-mcp-auth --account-id "
-                f"{account.account_id} to refresh tokens. Root cause: {err}"
+                f"{account.expanded_token_path}. Re-run authentication to refresh tokens. "
+                f"Root cause: {err}"
             ) from err
 
 
@@ -167,31 +176,34 @@ def authenticate_account(
             prompt_mfa=prompt_mfa,
         )
         client.login()
-        Path(account.expanded_token_path).parent.mkdir(parents=True, exist_ok=True)
-        client.garth.dump(account.expanded_token_path)
-        Path(account.expanded_token_base64_path).write_text(client.garth.dumps())
+        token_dir = Path(account.expanded_token_path)
+        token_dir.mkdir(parents=True, exist_ok=True)
+        client.client.dump(str(token_dir))
+        Path(account.expanded_token_base64_path).write_text(client.client.dumps())
         return True, f"Tokens saved for account '{account.account_id}'"
     except (
         FileNotFoundError,
-        GarthHTTPError,
         GarminConnectAuthenticationError,
+        GarminConnectConnectionError,
+        GarminConnectTooManyRequestsError,
         requests.exceptions.HTTPError,
     ) as err:
         return False, str(err)
 
 
 def _is_auth_failure(exc: BaseException) -> bool:
-    """Identify auth failures worth a one-shot re-login retry (401 / bad token)."""
+    """Identify auth failures worth a one-shot re-login retry (401 / bad token).
+
+    429 (TooManyRequests) is NOT retried — the caller should surface it as-is.
+    """
+    if isinstance(exc, GarminConnectTooManyRequestsError):
+        return False
     if isinstance(exc, GarminConnectAuthenticationError):
         return True
-    if isinstance(exc, GarthHTTPError):
-        err = getattr(exc, "error", None)
-        resp = getattr(err, "response", None) if err else None
-        if resp is not None and getattr(resp, "status_code", 0) == 401:
-            return True
-        # GarthHTTPError without a response object usually wraps an upstream 401
-        return "401" in str(exc)
-    return False
+    if isinstance(exc, requests.exceptions.HTTPError):
+        status = getattr(getattr(exc, "response", None), "status_code", 0)
+        return status == 401
+    return "401" in str(exc)
 
 
 def with_auth_retry(

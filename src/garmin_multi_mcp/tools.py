@@ -2141,18 +2141,9 @@ def register_tools(
             return auth_error
 
         try:
-            resp = with_auth_retry(
-                manager, account_id,
-                lambda c: c.garth.request(
-                    "DELETE", "connectapi", f"/workout-service/workout/{workout_id}", api=True
-                ),
-            )
-            return _json({
-                "account_id": account_id,
-                "workout_id": workout_id,
-                "deleted": resp.status_code == 204,
-                "status_code": resp.status_code,
-            })
+            client = manager.get_client(account_id)
+            client.delete_workout(workout_id)
+            return _json({"account_id": account_id, "workout_id": workout_id, "deleted": True})
         except Exception as err:
             return service_error_result(str(err))
 
@@ -2191,19 +2182,92 @@ def register_tools(
         try:
             resp = with_auth_retry(
                 manager, account_id,
-                lambda c: c.garth.post(
-                    "connectapi",
-                    f"/workout-service/schedule/{workout_id}",
-                    json={"date": date},
-                    api=True,
-                ),
+                lambda c: c.schedule_workout(workout_id, date),
             )
             return _json({
                 "account_id": account_id,
                 "workout_id": workout_id,
                 "scheduled_date": date,
-                "result": resp.json() if resp.content else {"status": "scheduled"},
+                "result": resp or {"status": "scheduled"},
             })
+        except Exception as err:
+            return service_error_result(str(err))
+
+    @app.tool(
+        annotations=_read_annotations("Download Garmin Activity FIT"),
+        meta=tool_security_meta(auth_config, required_scopes=[auth_config.fitness_read_scope]),
+        structured_output=False,
+    )
+    async def download_activity_fit(
+        account_id: str,
+        activity_id: int,
+        ctx: Context | None = None,
+    ) -> str | CallToolResult:
+        """Download the original FIT file for an activity and cache it on disk.
+
+        Writes to /data/fit-cache/{account_id}-{activity_id}.fit (a shared
+        volume). Returns the path plus activity start time / type so another
+        service (e.g. intervals-gateway) can decide on overlap / replacement
+        without re-parsing the FIT.
+        """
+        import zipfile
+        from pathlib import Path
+
+        auth_error = require_account_access(
+            auth_config,
+            authz_policy,
+            account_id=account_id,
+            required_scopes=[auth_config.fitness_read_scope],
+            ctx=ctx,
+        )
+        if auth_error:
+            return auth_error
+
+        try:
+            def _download(client):
+                activity = client.get_activity(activity_id)
+                raw = client.download_activity(
+                    activity_id,
+                    dl_fmt=client.ActivityDownloadFormat.ORIGINAL,
+                )
+                return activity, raw
+
+            activity, raw = with_auth_retry(manager, account_id, _download)
+
+            if raw[:2] == b"PK":
+                zf = zipfile.ZipFile(io.BytesIO(raw))
+                fit_names = [n for n in zf.namelist() if n.lower().endswith(".fit")]
+                if not fit_names:
+                    return service_error_result(
+                        f"Downloaded zip for {activity_id} contains no .fit: {zf.namelist()}"
+                    )
+                fit_bytes = zf.read(fit_names[0])
+            else:
+                fit_bytes = raw
+
+            if fit_bytes[8:12] != b".FIT":
+                return service_error_result(
+                    f"Payload for activity {activity_id} is not a FIT file (magic={fit_bytes[8:12]!r})"
+                )
+
+            cache_dir = Path("/data/fit-cache")
+            cache_dir.mkdir(parents=True, exist_ok=True)
+            path = cache_dir / f"{account_id}-{activity_id}.fit"
+            path.write_bytes(fit_bytes)
+
+            summary = (activity or {}).get("summaryDTO", {})
+            activity_type = (activity or {}).get("activityTypeDTO", {})
+            return _json(_clean({
+                "account_id": account_id,
+                "activity_id": activity_id,
+                "fit_path": str(path),
+                "size_bytes": len(fit_bytes),
+                "start_time_local": summary.get("startTimeLocal"),
+                "start_time_gmt": summary.get("startTimeGMT"),
+                "duration_seconds": summary.get("duration"),
+                "activity_type": activity_type.get("typeKey"),
+                "activity_name": (activity or {}).get("activityName"),
+            }))
         except Exception as err:
             return service_error_result(str(err))
 
