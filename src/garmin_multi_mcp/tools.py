@@ -415,6 +415,46 @@ def register_tools(
             return service_error_result(str(err))
 
     @app.tool(
+        annotations=_read_annotations("Get Garmin Move IQ Events"),
+        meta=tool_security_meta(auth_config, required_scopes=[auth_config.fitness_read_scope]),
+        structured_output=False,
+    )
+    async def get_move_iq_events(
+        account_id: str,
+        date: str,
+        ctx: Context | None = None,
+    ) -> str | CallToolResult:
+        """Read automatically detected activity intervals for a local date.
+
+        Events can overlap recorded workouts. Compare their local times before
+        counting them as additional activity. Duration is in minutes.
+        """
+        auth_error = require_account_access(
+            auth_config, authz_policy, account_id=account_id,
+            required_scopes=[auth_config.fitness_read_scope], ctx=ctx,
+        )
+        if auth_error:
+            return auth_error
+
+        try:
+            rows = manager.get_client(account_id).get_all_day_events(date)
+            if not isinstance(rows, list):
+                raise ValueError("Unexpected Garmin daily events response")
+            events = [
+                _clean({
+                    "type": row.get("activityType"),
+                    "subtype": row.get("activitySubType"),
+                    "start_time_local": row.get("startTimestampLocal"),
+                    "end_time_local": row.get("endTimestampLocal"),
+                    "duration_minutes": row.get("duration"),
+                })
+                for row in rows
+            ]
+            return _json({"account_id": account_id, "date": date, "count": len(events), "events": events})
+        except Exception as err:
+            return service_error_result(str(err))
+
+    @app.tool(
         annotations=_read_annotations("Get Garmin Activity"),
         meta=tool_security_meta(auth_config, required_scopes=[auth_config.fitness_read_scope]),
         structured_output=False,
