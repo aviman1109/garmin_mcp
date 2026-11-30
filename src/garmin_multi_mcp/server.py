@@ -16,7 +16,7 @@ from starlette.routing import Mount, Route
 import uvicorn
 
 from garmin_multi_mcp.auth.policy import AuthorizationPolicy
-from garmin_multi_mcp.auth_web import auth_endpoint
+from garmin_multi_mcp.auth_web import AccessIdentity, auth_endpoint
 from garmin_multi_mcp.config import load_accounts, load_app_config
 from garmin_multi_mcp.garmin_api import GarminClientManager
 from garmin_multi_mcp.tools import register_tools
@@ -148,11 +148,14 @@ def _wrap_http_app(http_app, runtime_config, accounts: dict, mcp_token: str) -> 
         ],
     )
     root_app.state.runtime_config = runtime_config
+    root_app.state.access_identity = AccessIdentity(
+        os.getenv("GARMIN_ACCESS_ISSUER", ""), os.getenv("GARMIN_ACCESS_AUDIENCE", "")
+    )
     root_app.state.garmin_accounts = accounts
     return root_app
 
 
-def build_app() -> tuple[FastMCP, GarminClientManager, object]:
+def build_app() -> tuple[FastMCP, GarminClientManager, object, dict]:
     """Build the MCP app and account manager."""
 
     load_dotenv()
@@ -201,17 +204,15 @@ def main() -> None:
         return
 
     transport = runtime_config.transport.lower()
-    if transport in {"http", "streamable-http"}:
+    if transport in {"http", "streamable-http", "sse"}:
         mcp_token = os.getenv("GARMIN_MCP_TOKEN", "")
         if not mcp_token:
-            raise RuntimeError("GARMIN_MCP_TOKEN is required for the http transport")
-        http_app = _wrap_http_app(app.streamable_http_app(), runtime_config, accounts, mcp_token)
-        uvicorn.run(http_app, host=runtime_config.host, port=runtime_config.port)
-        return
-
-    if transport == "sse":
-        sse_app = app.sse_app(mount_path=runtime_config.path)
-        uvicorn.run(sse_app, host=runtime_config.host, port=runtime_config.port)
+            raise RuntimeError("GARMIN_MCP_TOKEN is required for network transports")
+        if transport == "sse":
+            network_app = _wrap_bearer_auth(app.sse_app(mount_path=runtime_config.path), mcp_token)
+        else:
+            network_app = _wrap_http_app(app.streamable_http_app(), runtime_config, accounts, mcp_token)
+        uvicorn.run(network_app, host=runtime_config.host, port=runtime_config.port)
         return
 
     raise ValueError(

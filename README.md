@@ -57,7 +57,9 @@ project/
 cp config/accounts.example.yaml config/accounts.yaml
 ```
 
-然後依你的帳號調整 `account_id`、`label`、`token_path` 和 secret 路徑。
+依帳號調整 `account_id`、`label`、`token_path` 和 secret 路徑。若啟用 `/auth`，在每個 profile 的 `reauth_emails` 列出其擁有者的 Access 登入地址，並以 `email_env` 或 `email_file` 指定該 profile 的 Garmin 登入地址。
+
+登入頁需設定 `GARMIN_ACCESS_ISSUER`（Access team HTTPS origin）與 `GARMIN_ACCESS_AUDIENCE`（此應用程式的 AUD），用來驗證 Cloudflare Access 簽發的 JWT。通過驗證後，登入頁只會列出該使用者的 profile。
 
 範例：
 
@@ -111,7 +113,7 @@ export GARMIN_ACCOUNTS_FILE=config/accounts.yaml
 export MCP_TRANSPORT=http
 export MCP_HOST=0.0.0.0
 export PORT=38080
-export GARMIN_MCP_TOKEN="$(openssl rand -hex 32)"   # http transport 必填；client 帶 Authorization: Bearer <token>
+export GARMIN_MCP_TOKEN="$(openssl rand -hex 32)"   # HTTP/SSE transport 必填；client 帶 Authorization: Bearer <token>
 export MCP_ALLOWED_HOSTS="192.168.1.100:*,mcp.example.com,mcp.example.com:*"
 export MCP_ALLOWED_ORIGINS="http://192.168.1.100:*,https://mcp.example.com,https://mcp.example.com:*,https://chatgpt.com,https://chat.openai.com"
 garmin-multi-mcp

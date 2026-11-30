@@ -27,6 +27,7 @@ class GarminAccount:
     password: str | None = None
     password_file: str | None = None
     password_env: str | None = None
+    reauth_emails: tuple[str, ...] = ()
 
     @property
     def expanded_token_path(self) -> str:
@@ -141,6 +142,7 @@ def _normalize_account(raw: dict[str, Any], token_root: str) -> GarminAccount:
         password=raw.get("password"),
         password_file=raw.get("password_file"),
         password_env=raw.get("password_env"),
+        reauth_emails=tuple(e.strip().casefold() for e in _parse_list(raw.get("reauth_emails"))),
     )
 
 

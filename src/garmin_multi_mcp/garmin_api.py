@@ -14,7 +14,6 @@ import io
 import logging
 import os
 import sys
-from dataclasses import asdict
 from pathlib import Path
 from typing import Any, Callable, TypeVar
 
@@ -116,7 +115,9 @@ class GarminClientManager:
         account = self.get_account(account_id)
         valid, error = validate_tokens(account)
         return {
-            **asdict(account),
+            "account_id": account.account_id,
+            "label": account.label,
+            "is_cn": account.is_cn,
             "token_path": account.expanded_token_path,
             "token_base64_path": account.expanded_token_base64_path,
             "tokens_exist": token_exists(account),

@@ -3,6 +3,7 @@ default_account_id: jason
 
 accounts:
   - account_id: jason
+    reauth_emails: [jason@example.org]
     label: Jason Garmin
     token_path: /data/tokens/jason
     token_base64_path: /data/tokens/jason.b64
@@ -11,6 +12,7 @@ accounts:
     password_file: /run/secrets/garmin_jason_password
 
   - account_id: bob
+    reauth_emails: [bob@example.org]
     label: Bob Garmin
     token_path: /data/tokens/bob
     token_base64_path: /data/tokens/bob.b64

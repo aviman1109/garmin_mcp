@@ -1,7 +1,6 @@
 """Web UI for interactive Garmin account authentication.
 
-Provides a simple HTML form at /auth that lets anyone with LAN access
-authenticate a Garmin account without needing docker exec.
+Cloudflare Access authenticates the owner of each configured Garmin profile.
 
 Two-step flow (for accounts with MFA enabled):
   Step 1: POST email + password → if MFA required, return MFA form with session_token
@@ -12,13 +11,18 @@ from __future__ import annotations
 
 import asyncio
 import secrets
+import time
+from dataclasses import dataclass
+from html import escape
+from tempfile import NamedTemporaryFile
+
+import jwt
 from pathlib import Path
 from typing import Any
 
 from garminconnect import (
     Garmin,
     GarminConnectAuthenticationError,
-    GarminConnectConnectionError,
     GarminConnectTooManyRequestsError,
 )
 from starlette.requests import Request
@@ -27,9 +31,39 @@ from starlette.responses import HTMLResponse
 from garmin_multi_mcp.config import GarminAccount
 from garmin_multi_mcp.garmin_api import resolve_value
 
-# In-memory MFA session state: {session_token: (client, account)}
-# Cleared after use or on server restart.
-_mfa_sessions: dict[str, tuple[Garmin, GarminAccount]] = {}
+class AccessIdentity:
+    def __init__(self, issuer: str, audience: str):
+        self.issuer = issuer.rstrip("/")
+        self.audience = audience
+        self.keys = (
+            jwt.PyJWKClient(f"{self.issuer}/cdn-cgi/access/certs", timeout=5)
+            if self.issuer.startswith("https://") and audience else None
+        )
+
+    def email(self, assertion: str) -> str:
+        if self.keys is None:
+            raise RuntimeError("Access identity verification is not configured")
+        key = self.keys.get_signing_key_from_jwt(assertion)
+        claims = jwt.decode(
+            assertion, key.key, algorithms=["RS256"], issuer=self.issuer,
+            audience=self.audience, options={"require": ["exp", "iss", "aud", "email"]},
+        )
+        email = claims["email"]
+        if not isinstance(email, str) or not email.strip():
+            raise jwt.InvalidTokenError("Invalid identity")
+        return email.strip().casefold()
+
+
+@dataclass
+class PendingMFA:
+    client: Garmin
+    client_state: Any
+    account_id: str
+    owner: str
+    expires: float
+
+
+_mfa_sessions: dict[str, PendingMFA] = {}
 
 _CSS = """
 body { font-family: system-ui, sans-serif; max-width: 480px; margin: 60px auto; padding: 0 20px; color: #222; }
@@ -63,25 +97,17 @@ _PAGE = """<!doctype html>
 </body></html>"""
 
 
-def _page(body: str) -> HTMLResponse:
-    return HTMLResponse(_PAGE.format(css=_CSS, body=body))
+def _page(body: str, status: int = 200) -> HTMLResponse:
+    return HTMLResponse(_PAGE.format(css=_CSS, body=body), status_code=status,
+                        headers={"Cache-Control": "no-store"})
 
 
-def _login_form(accounts: list[str], account_id: str = "", message: str = "") -> str:
-    options = "".join(
-        f'<option value="{a}" {"selected" if a == account_id else ""}>{a}</option>'
-        for a in accounts
-    )
-    msg_html = f'<div class="msg err">{message}</div>' if message else ""
+def _login_form(account_id: str, message: str = "") -> str:
+    msg_html = f'<div class="msg err">{escape(message)}</div>' if message else ""
     return f"""
 {msg_html}
 <form method="post">
-  <label>Account
-    <select name="account_id">{options}</select>
-  </label>
-  <label>Garmin Email
-    <input type="email" name="email" autocomplete="username" required>
-  </label>
+  <p>Garmin profile: <strong>{escape(account_id)}</strong></p>
   <label>Password
     <input type="password" name="password" autocomplete="current-password" required>
   </label>
@@ -100,7 +126,7 @@ document.querySelector('form').addEventListener('submit', function() {{
 
 def _mfa_form(session_token: str, account_id: str) -> str:
     return f"""
-<div class="msg warn">MFA required for <strong>{account_id}</strong>. Check your email or authenticator app.</div>
+<div class="msg warn">MFA required for <strong>{escape(account_id)}</strong>. Check your email or authenticator app.</div>
 <form method="post">
   <input type="hidden" name="session_token" value="{session_token}">
   <label>MFA Code
@@ -120,86 +146,83 @@ document.querySelector('form').addEventListener('submit', function() {{
 
 
 def _success(account_id: str) -> str:
-    return f'<div class="msg ok">✅ <strong>{account_id}</strong> authenticated and tokens saved.</div>'
+    return f'<div class="msg ok">✅ <strong>{escape(account_id)}</strong> authenticated and tokens saved.</div>'
 
 
-async def _run_login(client: Garmin, **kwargs: Any) -> tuple[str | None, Any]:
-    """Run garminconnect login in a thread (it may do blocking I/O)."""
-    loop = asyncio.get_event_loop()
-    return await loop.run_in_executor(None, lambda: client.login(**kwargs))
+def _save_tokens(client: Garmin, account: GarminAccount) -> None:
+    token_dir = Path(account.expanded_token_path)
+    token_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    client.client.dump(str(token_dir))
+    target = Path(account.expanded_token_base64_path)
+    with NamedTemporaryFile(mode="w", dir=target.parent, delete=False) as tmp:
+        staged = Path(tmp.name)
+        try:
+            tmp.write(client.client.dumps())
+            tmp.flush()
+            staged.replace(target)
+        finally:
+            staged.unlink(missing_ok=True)
 
 
 async def auth_endpoint(request: Request) -> HTMLResponse:
-    accounts: dict[str, GarminAccount] = request.app.state.garmin_accounts
-    account_ids = sorted(accounts)
+    assertion = request.headers.get("Cf-Access-Jwt-Assertion")
+    if not assertion:
+        return _page("Sign in through Cloudflare Access to continue.", 401)
+    try:
+        owner = await asyncio.to_thread(request.app.state.access_identity.email, assertion)
+    except (jwt.PyJWKClientConnectionError, RuntimeError):
+        return _page("Identity verification temporarily unavailable.", 503)
+    except jwt.PyJWTError:
+        return _page("Access session is invalid. Sign in again.", 401)
+
+    matches = [a for a in request.app.state.garmin_accounts.values() if owner in a.reauth_emails]
+    if len(matches) != 1:
+        return _page("No unique Garmin profile configured for this identity.", 403)
+    account = matches[0]
+    now = time.monotonic()
+    for token in [key for key, entry in _mfa_sessions.items() if entry.expires <= now]:
+        del _mfa_sessions[token]
 
     if request.method == "GET":
-        return _page(_login_form(account_ids))
+        return _page(_login_form(account.account_id))
 
     form = await request.form()
-    session_token = str(form.get("session_token", "")).strip()
-    mfa_code = str(form.get("mfa_code", "")).strip()
-
-    # ── Step 2: complete MFA ──────────────────────────────────────────────
-    if session_token and mfa_code:
-        entry = _mfa_sessions.pop(session_token, None)
-        if entry is None:
-            return _page(_login_form(account_ids, message="Session expired. Please start over."))
-
-        client, account = entry
-        try:
-            loop = asyncio.get_event_loop()
-            await loop.run_in_executor(
-                None, lambda: client.client.resume_login(mfa_code)
-            )
-            token_dir = Path(account.expanded_token_path)
-            token_dir.mkdir(parents=True, exist_ok=True)
-            client.client.dump(str(token_dir))
-            Path(account.expanded_token_base64_path).write_text(client.client.dumps())
-        except Exception as err:
-            return _page(
-                _login_form(account_ids, account.account_id, message=f"MFA failed: {err}")
-            )
-        return _page(_success(account.account_id))
-
-    # ── Step 1: email + password ──────────────────────────────────────────
-    account_id = str(form.get("account_id", "")).strip()
-    email = str(form.get("email", "")).strip()
-    password = str(form.get("password", "")).strip()
-
-    account = accounts.get(account_id)
-    if not account:
-        return _page(_login_form(account_ids, message=f"Unknown account: {account_id}"))
-    if not email or not password:
-        return _page(_login_form(account_ids, account_id, message="Email and password are required."))
-
-    client = Garmin(email=email, password=password, is_cn=account.is_cn, return_on_mfa=True)
+    if form.get("account_id", account.account_id) != account.account_id:
+        return _page("This identity cannot update the selected profile.", 403)
+    email = resolve_value(account.email, account.email_file, account.email_env)
+    if not email:
+        return _page("Garmin email is not configured for this profile.", 503)
+    if str(form.get("email", email)).strip().casefold() != email.strip().casefold():
+        return _page("The Garmin email does not match this profile.", 403)
+    pending_token = str(form.get("session_token", ""))
     try:
-        result = await _run_login(client)
-        mfa_status = result[0] if isinstance(result, tuple) else result
+        if pending_token:
+            entry = _mfa_sessions.get(pending_token)
+            if not entry or entry.owner != owner or entry.account_id != account.account_id:
+                return _page(_login_form(account.account_id, "MFA session unavailable. Start again."), 403)
+            code = str(form.get("mfa_code", "")).strip()
+            if not code:
+                return _page(_mfa_form(pending_token, account.account_id), 400)
+            del _mfa_sessions[pending_token]
+            client = entry.client
+            await asyncio.to_thread(client.resume_login, entry.client_state, code)
+        else:
+            password = str(form.get("password", ""))
+            if not password:
+                return _page(_login_form(account.account_id, "Password required."), 400)
+            client = Garmin(email=email, password=password, is_cn=account.is_cn, return_on_mfa=True)
+            status, state = await asyncio.to_thread(client.login)
+            if status == "needs_mfa":
+                token = secrets.token_urlsafe(24)
+                _mfa_sessions[token] = PendingMFA(client, state, account.account_id, owner, time.monotonic() + 600)
+                return _page(_mfa_form(token, account.account_id))
+            if status is not None:
+                return _page(_login_form(account.account_id, "Unexpected Garmin login status."), 502)
+        _save_tokens(client, account)
+        return _page(_success(account.account_id))
     except GarminConnectTooManyRequestsError:
-        return _page(
-            _login_form(
-                account_ids,
-                account_id,
-                message="429 Too Many Requests — this IP is rate-limited by Garmin. "
-                        "Try again in a few minutes or use a different network.",
-            )
-        )
-    except GarminConnectAuthenticationError as err:
-        return _page(_login_form(account_ids, account_id, message=f"Auth failed: {err}"))
-    except (GarminConnectConnectionError, Exception) as err:
-        return _page(_login_form(account_ids, account_id, message=f"Error: {err}"))
-
-    # MFA required — park the client and show MFA form
-    if mfa_status:
-        token = secrets.token_urlsafe(24)
-        _mfa_sessions[token] = (client, account)
-        return _page(_mfa_form(token, account_id))
-
-    # No MFA — save tokens directly
-    token_dir = Path(account.expanded_token_path)
-    token_dir.mkdir(parents=True, exist_ok=True)
-    client.client.dump(str(token_dir))
-    Path(account.expanded_token_base64_path).write_text(client.client.dumps())
-    return _page(_success(account_id))
+        return _page(_login_form(account.account_id, "Garmin rate limit reached. Try again later."), 429)
+    except GarminConnectAuthenticationError:
+        return _page(_login_form(account.account_id, "Garmin authentication failed."), 401)
+    except Exception:
+        return _page(_login_form(account.account_id, "Login could not be completed. Try again later."), 502)
