@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from dataclasses import replace
+import os
+import secrets
 import sys
 
 from dotenv import load_dotenv
@@ -31,6 +33,33 @@ Use read tools to inspect profile, wellness, readiness, and activity data for th
 async def _oauth_disabled_endpoint(_request) -> JSONResponse:
     """OAuth is disabled - return 404 for all OAuth discovery endpoints."""
     return JSONResponse({"error": "OAuth is disabled for this MCP server."}, status_code=404)
+
+
+def _wrap_bearer_auth(app, token: str):
+    """Require `Authorization: Bearer <token>` on every HTTP request to `app`."""
+
+    expected = token.encode()
+
+    async def wrapped(scope, receive, send):
+        if scope["type"] == "http":
+            presented = b""
+            for key, value in scope.get("headers", []):
+                if key.lower() == b"authorization":
+                    scheme, _, credential = value.partition(b" ")
+                    if scheme.lower() == b"bearer":
+                        presented = credential.strip()
+                    break
+            if not secrets.compare_digest(presented, expected):
+                response = JSONResponse(
+                    {"error": "Unauthorized"},
+                    status_code=401,
+                    headers={"WWW-Authenticate": 'Bearer realm="garmin-mcp"'},
+                )
+                await response(scope, receive, send)
+                return
+        await app(scope, receive, send)
+
+    return wrapped
 
 
 def _wrap_trailing_slash_compat(app, request_path: str):
@@ -89,9 +118,10 @@ def _wrap_octet_stream_compat(app, request_path: str):
     return wrapped
 
 
-def _wrap_http_app(http_app, runtime_config, accounts: dict) -> Starlette:
+def _wrap_http_app(http_app, runtime_config, accounts: dict, mcp_token: str) -> Starlette:
     wrapped_app = _wrap_trailing_slash_compat(http_app, runtime_config.path)
     wrapped_app = _wrap_octet_stream_compat(wrapped_app, runtime_config.path)
+    wrapped_app = _wrap_bearer_auth(wrapped_app, mcp_token)
 
     lifespan = getattr(http_app.router, "lifespan_context", None)
     root_app = Starlette(
@@ -172,7 +202,10 @@ def main() -> None:
 
     transport = runtime_config.transport.lower()
     if transport in {"http", "streamable-http"}:
-        http_app = _wrap_http_app(app.streamable_http_app(), runtime_config, accounts)
+        mcp_token = os.getenv("GARMIN_MCP_TOKEN", "")
+        if not mcp_token:
+            raise RuntimeError("GARMIN_MCP_TOKEN is required for the http transport")
+        http_app = _wrap_http_app(app.streamable_http_app(), runtime_config, accounts, mcp_token)
         uvicorn.run(http_app, host=runtime_config.host, port=runtime_config.port)
         return
 

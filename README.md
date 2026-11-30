@@ -111,6 +111,7 @@ export GARMIN_ACCOUNTS_FILE=config/accounts.yaml
 export MCP_TRANSPORT=http
 export MCP_HOST=0.0.0.0
 export PORT=38080
+export GARMIN_MCP_TOKEN="$(openssl rand -hex 32)"   # http transport 必填；client 帶 Authorization: Bearer <token>
 export MCP_ALLOWED_HOSTS="192.168.1.100:*,mcp.example.com,mcp.example.com:*"
 export MCP_ALLOWED_ORIGINS="http://192.168.1.100:*,https://mcp.example.com,https://mcp.example.com:*,https://chatgpt.com,https://chat.openai.com"
 garmin-multi-mcp
